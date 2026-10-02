@@ -1,8 +1,8 @@
 import base64
 import json
 import re
-import shutil
 import time
+import uuid
 from io import BytesIO
 from pathlib import Path
 from typing import Optional, Tuple
@@ -11,18 +11,20 @@ import aiohttp
 from PIL import Image as PILImage
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import filter, AstrMessageEvent
-from astrbot.api.message_components import Reply
+from astrbot.api.message_components import Image as ImageComponent, Reply, Video as VideoComponent
 from astrbot.api.star import Context, Star
 from astrbot.core.agent.message import UserMessageSegment, TextPart, ImageURLPart
 
 from .comfyui_api import ComfyUIAPI
-from .image_to_image import ImageToImage
+from .llm_tools import COMPLETION_FEEDBACK_HINT, create_tools
+from .image_inputs import load_executor_images
+from .qwen_image import QwenImage
 from .image_to_text import ImageToText
 from .image_to_video import ImageToVideo
 from .text_to_image import TextToImage
 
-DRAW_ALIASES = ('draw', '绘图', '文生图', '画图')
-IMG2IMG_ALIASES = ('img2img', '图生图', '图像编辑', 'i2i')
+DRAW_ALIASES = ('draw',)
+SD_DRAW_ALIASES = ('draw_sd',)
 IMG2VIDEO_ALIASES = ('img2video', '图生视频', '生视频', 'i2v')
 
 # 用户输入图片下载限制
@@ -65,14 +67,6 @@ def _strip_command_prefix(text: str, aliases: tuple) -> str:
     return text
 
 
-def _safe_workflow_filename(name: str, default: str) -> str:
-    """对工作流文件名做 basename 截断，避免路径穿越"""
-    if not name:
-        return default
-    base = Path(name).name
-    return base or default
-
-
 class ComfyUIHub(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -103,10 +97,13 @@ class ComfyUIHub(Star):
         timeout = config.get("timeout", 300)
         self.api = ComfyUIAPI(server_url, timeout)
 
-        self.txt2img = self._init_txt2img(config, plugin_dir, workflow_dir)
-        self.img2txt = self._init_img2txt(config, plugin_dir, workflow_dir)
-        self._img2img_engine = self._init_img2img(config, plugin_dir, workflow_dir)
-        self._img2video_engine = self._init_img2video(config, plugin_dir, workflow_dir)
+        self.txt2img = self._init_engine(TextToImage, "enable_txt2img", "sd_workflow", "example_sd_image.json", workflow_dir)
+        self.img2txt = self._init_engine(ImageToText, "enable_tagger", "tagger_workflow", "example_tagger.json", workflow_dir)
+        self._qwen_engine = self._init_engine(QwenImage, "enable_qwen", "qwen_workflow", "example_qwen_image.json", workflow_dir)
+        self._img2video_engine = self._init_engine(
+            ImageToVideo, "enable_img2video", "video_workflow", "example_wan_video.json", workflow_dir,
+            max_frames=int(config.get("img2video_max_frames", 240)),
+        )
 
         # 输入审查
         self.enable_input_censorship = config.get("enable_input_censorship", True)
@@ -142,110 +139,23 @@ class ComfyUIHub(Star):
             "⚠️ 当前会话未在白名单内，绘图服务暂不可用。",
         )
 
-    def _init_txt2img(self, config, plugin_dir, workflow_dir):
-        if not config.get("enable_txt2img", True):
+        self.context.add_llm_tools(*create_tools(self))
+
+    def _init_engine(self, engine, enabled_key, workflow_key, builtin, workflow_dir, **options):
+        if not self.config.get(enabled_key, True):
             return None
-        workflow_filename = _safe_workflow_filename(
-            config.get("txt2img_workflow", "example_text2img.json"),
-            "example_text2img.json",
-        )
-        workflow_path = workflow_dir / workflow_filename
-        if not workflow_path.exists():
-            workflow_path = workflow_dir / "example_text2img.json"
-            example_path = plugin_dir / "example_text2img.json"
-            if example_path.exists() and not workflow_path.exists():
-                shutil.copy(example_path, workflow_path)
-
-        return TextToImage(
-            self.api,
-            str(workflow_path),
-            config.get("txt2img_positive_node", "6"),
-            config.get("txt2img_negative_node", "7"),
-            config.get("resolution_node", ""),
-            config.get("resolution_width_field", "width"),
-            config.get("resolution_height_field", "height"),
-            config.get("upscale_node", ""),
-            config.get("upscale_scale_field", "resize_scale"),
-        )
-
-    def _init_img2txt(self, config, plugin_dir, workflow_dir):
-        if not config.get("enable_tagger", True):
+        filename = self.config.get(workflow_key, "").strip()
+        try:
+            if filename:
+                path = (workflow_dir / filename).resolve()
+                if path.parent != workflow_dir.resolve():
+                    raise ValueError("自定义工作流必须位于 workflows 目录内")
+            else:
+                path = Path(__file__).parent / "workflows" / builtin
+            return engine(self.api, str(path), **options)
+        except (OSError, ValueError) as error:
+            logger.error(f"[ComfyUI] {workflow_key} 工作流加载失败：{error}")
             return None
-        workflow_filename = _safe_workflow_filename(config.get("tagger_workflow", ""), "example_tagger.json")
-        tagger_workflow_path = workflow_dir / workflow_filename
-        if not tagger_workflow_path.exists():
-            tagger_workflow_path = workflow_dir / "example_tagger.json"
-            example_tagger_path = plugin_dir / "example_tagger.json"
-            if example_tagger_path.exists() and not tagger_workflow_path.exists():
-                shutil.copy(example_tagger_path, tagger_workflow_path)
-
-        if not tagger_workflow_path.exists():
-            return None
-
-        return ImageToText(
-            self.api,
-            str(tagger_workflow_path),
-            config.get("tagger_output_node", ""),
-            config.get("tagger_input_node", ""),
-        )
-
-    def _init_img2img(self, config, plugin_dir, workflow_dir):
-        if not config.get("enable_img2img", True):
-            return None
-        workflow_filename = _safe_workflow_filename(
-            config.get("img2img_workflow", "example_img2img.json"),
-            "example_img2img.json",
-        )
-        workflow_path = workflow_dir / workflow_filename
-        if not workflow_path.exists():
-            example_path = plugin_dir / "example_img2img.json"
-            if example_path.exists() and not workflow_path.exists():
-                shutil.copy(example_path, workflow_path)
-
-        if not workflow_path.exists():
-            return None
-
-        input_node_str = config.get("img2img_input_node", "15")
-        input_nodes_list = [n.strip() for n in input_node_str.split(",") if n.strip()]
-        return ImageToImage(
-            self.api,
-            str(workflow_path),
-            config.get("img2img_positive_node", "20"),
-            config.get("img2img_negative_node", "21"),
-            input_nodes_list,
-        )
-
-    def _init_img2video(self, config, plugin_dir, workflow_dir):
-        if not config.get("enable_img2video", True):
-            return None
-        workflow_filename = _safe_workflow_filename(
-            config.get("img2video_workflow", "example_image2video.json"),
-            "example_image2video.json",
-        )
-        workflow_path = workflow_dir / workflow_filename
-        if not workflow_path.exists():
-            example_path = plugin_dir / "example_image2video.json"
-            if example_path.exists():
-                shutil.copy(example_path, workflow_path)
-
-        if not workflow_path.exists():
-            return None
-
-        return ImageToVideo(
-            self.api,
-            str(workflow_path),
-            config.get("img2video_positive_node", "3"),
-            config.get("img2video_negative_node", "4"),
-            config.get("img2video_input_node", "2"),
-            config.get("img2video_resolution_node", "1"),
-            config.get("img2video_resolution_width_field", "width"),
-            config.get("img2video_resolution_height_field", "height"),
-            config.get("img2video_fps_node", "18"),
-            config.get("img2video_fps_field", "value"),
-            config.get("img2video_length_node", "20"),
-            config.get("img2video_length_field", "value"),
-            int(config.get("img2video_max_frames", 240)),
-        )
 
     # ----- 数据加载与持久化 -----
 
@@ -437,7 +347,7 @@ class ComfyUIHub(Star):
                 umo = event.unified_msg_origin
                 provider_id = await self.context.get_current_chat_provider_id(umo=umo)
                 if not provider_id:
-                    return True, "No Provider"
+                    raise RuntimeError("未配置可用的审查提供商")
 
             llm_resp = await self.context.llm_generate(
                 chat_provider_id=provider_id,
@@ -446,7 +356,7 @@ class ComfyUIHub(Star):
             )
 
             if not llm_resp or not llm_resp.completion_text:
-                return True, "No Response"
+                raise RuntimeError("审查提供商未返回有效结果")
 
             result = llm_resp.completion_text.strip()
             logger.info(f"[输入审查] LLM原始响应: {result}")
@@ -465,19 +375,12 @@ class ComfyUIHub(Star):
                                            is_img2img_input: bool = False) -> Tuple[bool, str]:
         """使用多模态 LLM 检查图片安全"""
         try:
-            if is_img2img_input:
-                if not self.img2img_input_censorship_use_llm:
-                    return True, "LLM Disabled"
-            else:
-                if not self.output_censorship_use_llm:
-                    return True, "LLM Disabled"
-
             provider_id = self.llm_provider_id
             if not provider_id:
                 umo = event.unified_msg_origin
                 provider_id = await self.context.get_current_chat_provider_id(umo=umo)
                 if not provider_id:
-                    return True, "No Provider"
+                    raise RuntimeError("未配置可用的审查提供商")
 
             image_base64 = base64.b64encode(image_data).decode('utf-8')
             try:
@@ -500,7 +403,7 @@ class ComfyUIHub(Star):
             )
 
             if not llm_resp or not llm_resp.completion_text:
-                return True, "No Response"
+                raise RuntimeError("审查提供商未返回有效结果")
 
             result = llm_resp.completion_text.strip()
             logger.info(f"[{check_type}审查] 多模态LLM原始响应: {result}")
@@ -657,11 +560,11 @@ class ComfyUIHub(Star):
 
     # ----- 参数解析 -----
 
-    def _parse_params(self, text: str) -> tuple:
+    def _parse_params(self, text: str, default_negative: Optional[str] = None) -> tuple:
         """解析用户输入的参数"""
         params = {
             'positive': '',
-            'negative': self.default_negative,
+            'negative': self.default_negative if default_negative is None else default_negative,
             'chain': self.default_chain,
             'width': None,
             'height': None,
@@ -722,7 +625,9 @@ class ComfyUIHub(Star):
 
     # ----- 队列回调工厂 -----
 
-    def _make_queue_callbacks(self, event: AstrMessageEvent, generating_msg: str):
+    def _make_queue_callbacks(self, event: AstrMessageEvent, generating_msg: str, notify: bool = True):
+        if not notify:
+            return None, None
         async def on_queue_wait(running_count: int, pending_count: int, waited: float):
             await self._send_text_message(
                 event,
@@ -788,7 +693,7 @@ class ComfyUIHub(Star):
 
     def _maybe_compress_for_platform(self, image_data: bytes, platform_name: str) -> Tuple[Path, Optional[str]]:
         """对超大图片做平台限制下的压缩，返回 (临时文件路径, 警告信息或 None)"""
-        temp_file = self.temp_dir / f"{int(time.time())}.png"
+        temp_file = self.temp_dir / f"{uuid.uuid4().hex}.png"
         with open(temp_file, "wb") as f:
             f.write(image_data)
 
@@ -822,7 +727,7 @@ class ComfyUIHub(Star):
                 buffer = BytesIO()
                 img.save(buffer, format=fmt, quality=quality)
                 if buffer.tell() <= PLATFORM_FILE_SIZE_LIMIT:
-                    new_temp = self.temp_dir / f"{int(time.time())}{ext}"
+                    new_temp = temp_file.with_suffix(ext)
                     with open(new_temp, "wb") as f:
                         f.write(buffer.getvalue())
                     final_mb = buffer.tell() / (1024 * 1024)
@@ -943,91 +848,157 @@ class ComfyUIHub(Star):
 
     # ----- 提取消息中的图片 -----
 
-    async def _collect_images_from_event(self, event: AstrMessageEvent, take_first_only: bool = False) -> list:
-        """从消息（含 Reply）中收集图片数据"""
-        from astrbot.api.message_components import Image as ImageComponent, Reply as ReplyComponent
-        chain = event.get_messages()
+    async def _collect_images_from_event(self, event: AstrMessageEvent, take_first_only: bool = False, image_indices=None, image_paths=None) -> list:
+        """读取消息图片或代码执行器产物，序号从 1 开始。"""
+        if image_paths and not image_indices:
+            return await load_executor_images(self.context, event, image_paths, self.temp_dir,
+                                              MAX_INPUT_IMAGE_BYTES, INPUT_IMAGE_TIMEOUT)
+        components = []
+        for message in event.get_messages():
+            chain = message.chain if isinstance(message, Reply) and message.chain else [message]
+            components.extend(item for item in chain if isinstance(item, ImageComponent))
+        if image_indices:
+            selected = []
+            for index in image_indices:
+                if isinstance(index, bool) or not isinstance(index, (int, float)) or not 1 <= index <= len(components) or int(index) != index:
+                    raise ValueError(f"图片序号无效：当前消息及引用消息共有 {len(components)} 张图，序号从 1 开始")
+                selected.append(components[int(index) - 1])
+            components = selected
+        if take_first_only:
+            components = components[:1]
         images = []
-        for msg in chain:
-            if isinstance(msg, ReplyComponent) and msg.chain:
-                for chain_msg in msg.chain:
-                    if isinstance(chain_msg, ImageComponent):
-                        data = await self._get_image_data(chain_msg)
-                        if data:
-                            images.append(data)
-                            if take_first_only:
-                                return images
-            elif isinstance(msg, ImageComponent):
-                data = await self._get_image_data(msg)
-                if data:
-                    images.append(data)
-                    if take_first_only:
-                        return images
+        for component in components:
+            data = await self._get_image_data(component)
+            if not data:
+                raise ValueError(f"第 {len(images) + 1} 张图片读取失败，请重试")
+            images.append(data)
+        if image_paths:
+            images.extend(await load_executor_images(self.context, event, image_paths, self.temp_dir,
+                                                     MAX_INPUT_IMAGE_BYTES, INPUT_IMAGE_TIMEOUT))
         return images
+
+    async def _generate_image(self, event, backend, prompt, negative=None, width=None, height=None,
+                              scale=None, mode="generate", image_indices=None, image_paths=None, notify_progress=True):
+        engine = self.txt2img if backend == "sd" else self._qwen_engine
+        if engine is None:
+            return None, "绘图功能未开启或工作流加载失败"
+        passed, reject_msg = self._check_whitelist(event)
+        if not passed:
+            return None, reject_msg
+        if not prompt.strip():
+            return None, "请输入提示词"
+        images = []
+        try:
+            if backend == "qwen" and mode != "generate":
+                images = await self._collect_images_from_event(event, image_indices=image_indices, image_paths=image_paths)
+                if mode == "edit" and not images:
+                    return None, "编辑需要图片，请在当前消息附图或回复包含图片的消息"
+                if len(images) > engine.MAX_REFERENCE_IMAGES:
+                    return None, f"当前 ComfyUI 节点最多接收 {engine.MAX_REFERENCE_IMAGES} 张参考图"
+            for image in images:
+                safe, message = await self._check_img2img_input_censorship(event, image)
+                if not safe:
+                    return None, message
+            prompt, message = await self._run_input_text_censorship(event, prompt)
+            if prompt is None:
+                return None, message or "已被审查系统拒绝"
+            if negative is None:
+                negative = self.default_negative if backend == "sd" else ""
+            on_wait, on_submitted = self._make_queue_callbacks(event, "正在编辑图片..." if images else "正在生成图片...", notify=notify_progress)
+            kwargs = dict(width=width, height=height, scale=scale, max_wait=self.api.timeout,
+                          on_wait_callback=on_wait, on_submitted_callback=on_submitted)
+            if backend == "qwen":
+                kwargs["image_data_list"] = images
+            data = await engine.generate(prompt, negative, **kwargs)
+        except ValueError as error:
+            return None, str(error)
+        except (aiohttp.ClientError, TimeoutError) as error:
+            logger.error(f"[ComfyUI] 绘图连接失败：{error}")
+            return None, "ComfyUI 连接失败，请稍后重试"
+        if not data:
+            return None, "生成失败，请检查 ComfyUI 日志"
+        safe, message = await self._check_output_censorship(event, data, "文生图" if backend == "sd" else "Qwen")
+        return (data, None) if safe else (None, message)
+
+    async def _generate_video(self, event, prompt="", negative="", image_index=None, fps=None, length=None, image_path=None, notify_progress=True):
+        if self._img2video_engine is None:
+            return None, "图生视频功能未开启或工作流加载失败"
+        passed, reject_msg = self._check_whitelist(event)
+        if not passed:
+            return None, reject_msg
+        try:
+            images = await self._collect_images_from_event(event, take_first_only=True,
+                image_indices=[image_index] if image_index is not None and not image_path else None,
+                image_paths=[image_path] if image_path else None)
+            if not images:
+                return None, "图生视频需要图片，请在当前消息附图或回复包含图片的消息"
+            safe, message = await self._check_img2img_input_censorship(event, images[0])
+            if not safe:
+                return None, message
+            prompt, message = await self._run_input_text_censorship(event, prompt)
+            if prompt is None:
+                return None, message or "已被审查系统拒绝"
+            on_wait, on_submitted = self._make_queue_callbacks(event, "正在生成视频...", notify=notify_progress)
+            data = await self._img2video_engine.generate(images[0], prompt, negative, fps=fps, length=length,
+                max_wait=self.api.timeout, on_wait_callback=on_wait, on_submitted_callback=on_submitted)
+        except ValueError as error:
+            return None, str(error)
+        except (aiohttp.ClientError, TimeoutError) as error:
+            logger.error(f"[ComfyUI] 视频连接失败：{error}")
+            return None, "ComfyUI 连接失败，请稍后重试"
+        return (data, None) if data else (None, "生成失败，请检查 ComfyUI 日志")
+
+    async def _get_image_tags(self, event, image_index=None, image_path=None, notify_progress=True):
+        if self.img2txt is None:
+            return None, "Tagger 功能未开启或工作流加载失败"
+        passed, reject_msg = self._check_whitelist(event)
+        if not passed:
+            return None, reject_msg
+        try:
+            images = await self._collect_images_from_event(event, take_first_only=True,
+                image_indices=[image_index] if image_index is not None and not image_path else None,
+                image_paths=[image_path] if image_path else None)
+            if not images:
+                return None, "提取标签需要图片，请在当前消息附图或回复包含图片的消息"
+            on_wait, on_submitted = self._make_queue_callbacks(event, "正在识别图片标签...", notify=notify_progress)
+            text = await self.img2txt.generate(images[0], max_wait=self.api.timeout,
+                on_wait_callback=on_wait, on_submitted_callback=on_submitted)
+        except ValueError as error:
+            return None, str(error)
+        except (aiohttp.ClientError, TimeoutError) as error:
+            logger.error(f"[ComfyUI] Tagger 连接失败：{error}")
+            return None, "ComfyUI 连接失败，请稍后重试"
+        return (text.replace("_", " "), None) if text else (None, "标签识别失败，请检查 ComfyUI 日志")
+
     # ----- 命令：文生图 -----
 
-    @filter.command("draw", alias=set(DRAW_ALIASES[1:]))
-    async def draw(self, event: AstrMessageEvent):
-        """文生图指令"""
-        if not self.txt2img:
-            yield event.plain_result("⚠️ 文生图功能未开启")
-            return
-
+    @filter.command("draw_sd")
+    async def draw_sd(self, event: AstrMessageEvent):
+        """SD 动漫文生图。"""
         passed, reject_msg = self._check_whitelist(event)
         if not passed:
             if reject_msg:
                 yield event.plain_result(reject_msg)
             return
-
-        text = _strip_command_prefix(event.message_str.strip(), DRAW_ALIASES)
-
-        # 管理员子命令
-        handled, msg = await self._handle_admin_subcommand(event, text)
+        text = _strip_command_prefix(event.message_str.strip(), SD_DRAW_ALIASES)
+        handled, message = await self._handle_admin_subcommand(event, text)
         if handled:
-            if msg:
-                yield event.plain_result(msg)
+            if message:
+                yield event.plain_result(message)
             return
-
-        if not text:
-            yield event.plain_result("请输入提示词")
-            return
-
         positive, negative, chain, width, height, scale = self._parse_params(text)
-
-        positive, censor_msg = await self._run_input_text_censorship(event, positive)
-        if positive is None:
-            yield event.plain_result(censor_msg or "⚠️ 已被审查系统拒绝。")
+        data, error = await self._generate_image(event, "sd", positive, negative, width, height, scale)
+        if data is None:
+            if error:
+                yield event.plain_result(error)
             return
-
-        if not positive:
-            yield event.plain_result("请输入正面提示词")
-            return
-
-        on_wait, on_submitted = self._make_queue_callbacks(event, "正在生成图片...")
-        image_data = await self.txt2img.generate(
-            positive, negative, width, height, scale,
-            on_wait_callback=on_wait,
-            on_submitted_callback=on_submitted,
-        )
-
-        if not image_data:
-            yield event.plain_result("生成失败")
-            return
-
-        is_safe, message = await self._check_output_censorship(event, image_data, "文生图")
-        if not is_safe:
-            yield event.plain_result(message)
-            return
-
-        temp_file, warn = self._maybe_compress_for_platform(image_data, event.get_platform_name())
+        path, warn = self._maybe_compress_for_platform(data, event.get_platform_name())
         if warn:
             yield event.plain_result(warn)
-
-        if event.get_platform_name() != "aiocqhttp":
-            yield event.image_result(str(temp_file))
+        if event.get_platform_name() == "aiocqhttp":
+            await self._send_image_message(event, path, chain)
         else:
-            await self._send_image_message(event, temp_file, chain)
-
+            yield event.image_result(str(path))
         event.stop_event()
 
     # ----- 命令：撤回 -----
@@ -1094,138 +1065,51 @@ class ComfyUIHub(Star):
 
     @filter.command("tagger", alias={'tag', '标签'})
     async def tagger(self, event: AstrMessageEvent):
-        """图片标签识别指令"""
-        if not self.img2txt:
-            yield event.plain_result("⚠️ 图片标签识别功能未开启")
+        text, error = await self._get_image_tags(event)
+        if text is None:
+            if error:
+                yield event.plain_result(error)
             return
-
-        passed, reject_msg = self._check_whitelist(event)
-        if not passed:
-            if reject_msg:
-                yield event.plain_result(reject_msg)
-            return
-
-        images = await self._collect_images_from_event(event, take_first_only=True)
-        if not images:
-            yield event.plain_result("请发送或回复一张图片")
-            return
-
-        image_data = images[0]
-        logger.info(f"成功获取图片数据，大小: {len(image_data)} 字节")
-
-        on_wait, on_submitted = self._make_queue_callbacks(event, "正在识别图片标签...")
-        result_text = await self.img2txt.generate(
-            image_data,
-            on_wait_callback=on_wait,
-            on_submitted_callback=on_submitted,
-        )
-        logger.info(f"标签识别结果: {result_text}")
-
-        if not result_text:
-            yield event.plain_result("识别失败")
-            return
-
-        # Tagger 输出按 Danbooru 风格用下划线连接，替换为空格更可读
-        formatted_tags = result_text.replace('_', ' ')
-        logger.info(f"格式化后的标签: {formatted_tags}")
-        yield event.plain_result(f"【标签】\n{formatted_tags}")
+        yield event.plain_result(f"【标签】\n{text}")
         event.stop_event()
 
-    # ----- 命令：图生图 -----
+    # ----- 命令：Qwen 生成与编辑 -----
 
-    @filter.command("img2img", alias=set(IMG2IMG_ALIASES[1:]))
-    async def cmd_img2img(self, event: AstrMessageEvent):
-        """图生图指令"""
-        if not self._img2img_engine:
-            yield event.plain_result("⚠️ 图生图功能未开启")
-            return
-
+    @filter.command("draw")
+    async def draw(self, event: AstrMessageEvent):
+        """无图生成，有图按顺序作为 Qwen 2.1 参考图。"""
         passed, reject_msg = self._check_whitelist(event)
         if not passed:
             if reject_msg:
                 yield event.plain_result(reject_msg)
             return
-
-        image_data_list = await self._collect_images_from_event(event)
-        if not image_data_list:
-            yield event.plain_result("请发送或回复一张图片")
-            return
-
-        text = _strip_command_prefix(event.message_str.strip(), IMG2IMG_ALIASES)
-        positive, negative, chain_param, _w, _h, _s = self._parse_params(text)
-
-        if not positive:
-            yield event.plain_result("请输入提示词")
-            return
-
-        logger.info(
-            f"成功获取 {len(image_data_list)} 张图片，大小: "
-            f"{', '.join(f'{len(d)} 字节' for d in image_data_list)}"
-        )
-
-        # 输入图片审查
-        for img_data in image_data_list:
-            is_safe, message = await self._check_img2img_input_censorship(event, img_data)
-            if not is_safe:
+        text = _strip_command_prefix(event.message_str.strip(), DRAW_ALIASES)
+        handled, message = await self._handle_admin_subcommand(event, text)
+        if handled:
+            if message:
                 yield event.plain_result(message)
-                return
-
-        # 输入文本审查
-        positive, censor_msg = await self._run_input_text_censorship(event, positive)
-        if positive is None:
-            yield event.plain_result(censor_msg or "⚠️ 已被审查系统拒绝。")
             return
-
-        on_wait, on_submitted = self._make_queue_callbacks(event, "正在生成图片...")
-        result_image = await self._img2img_engine.generate(
-            image_data_list, positive, negative,
-            on_wait_callback=on_wait,
-            on_submitted_callback=on_submitted,
-        )
-
-        if not result_image:
-            yield event.plain_result("生成失败")
+        positive, negative, chain, width, height, scale = self._parse_params(text, default_negative="")
+        data, error = await self._generate_image(event, "qwen", positive, negative, width, height, scale, mode="auto")
+        if data is None:
+            if error:
+                yield event.plain_result(error)
             return
-
-        is_safe, message = await self._check_output_censorship(event, result_image, "图生图")
-        if not is_safe:
-            yield event.plain_result(message)
-            return
-
-        temp_file, warn = self._maybe_compress_for_platform(result_image, event.get_platform_name())
+        path, warn = self._maybe_compress_for_platform(data, event.get_platform_name())
         if warn:
             yield event.plain_result(warn)
-
-        if event.get_platform_name() != "aiocqhttp":
-            yield event.image_result(str(temp_file))
+        if event.get_platform_name() == "aiocqhttp":
+            await self._send_image_message(event, path, chain)
         else:
-            await self._send_image_message(event, temp_file, chain_param)
-
+            yield event.image_result(str(path))
         event.stop_event()
 
     # ----- 命令：图生视频 -----
 
     @filter.command("img2video", alias=set(IMG2VIDEO_ALIASES[1:]))
     async def cmd_img2video(self, event: AstrMessageEvent):
-        """图生视频指令"""
-        if not self._img2video_engine:
-            yield event.plain_result("⚠️ 图生视频功能未开启")
-            return
-
-        passed, reject_msg = self._check_whitelist(event)
-        if not passed:
-            if reject_msg:
-                yield event.plain_result(reject_msg)
-            return
-
-        from astrbot.api.message_components import Video as VideoComponent
-
-        images = await self._collect_images_from_event(event, take_first_only=True)
-        image_data = images[0] if images else None
-
         text = _strip_command_prefix(event.message_str.strip(), IMG2VIDEO_ALIASES)
-        positive, negative, _chain_param, _w, _h, _s = self._parse_params(text)
-
+        positive, negative, _chain, _width, _height, _scale = self._parse_params(text)
         # 从 positive 中再额外提取 fps / length
         fps_value: Optional[float] = None
         length_value: Optional[float] = None
@@ -1242,38 +1126,12 @@ class ComfyUIHub(Star):
                 length_value = float(m.group(1))
                 positive = re.sub(length_pattern, '', positive, flags=re.IGNORECASE).strip()
 
-        if not image_data:
-            yield event.plain_result("⚠️ 图生视频需要提供图片")
+        video_data, error = await self._generate_video(event, positive, negative, fps=fps_value, length=length_value)
+        if video_data is None:
+            if error:
+                yield event.plain_result(error)
             return
-
-        logger.info(
-            f"[图生视频] 已接收图片 {len(image_data)} 字节，"
-            f"提示词: {positive or '(空)'}, fps={fps_value}, length={length_value}"
-        )
-
-        is_safe, message = await self._check_img2img_input_censorship(event, image_data)
-        if not is_safe:
-            yield event.plain_result(message)
-            return
-
-        positive, censor_msg = await self._run_input_text_censorship(event, positive)
-        if positive is None:
-            yield event.plain_result(censor_msg or "⚠️ 已被审查系统拒绝。")
-            return
-
-        on_wait, on_submitted = self._make_queue_callbacks(event, "正在生成视频...")
-        video_data = await self._img2video_engine.generate(
-            image_data, positive, negative,
-            fps=fps_value, length=length_value,
-            on_wait_callback=on_wait,
-            on_submitted_callback=on_submitted,
-        )
-
-        if not video_data:
-            yield event.plain_result("生成失败")
-            return
-
-        temp_file = self.temp_dir / f"{int(time.time())}.mp4"
+        temp_file = self.temp_dir / f"{uuid.uuid4().hex}.mp4"
         with open(temp_file, "wb") as f:
             f.write(video_data)
 
@@ -1289,4 +1147,65 @@ class ComfyUIHub(Star):
 
         event.stop_event()
 
+    # ----- LLM 工具：结果发送与结构化参数 -----
 
+    async def _send_tool_image(self, event, data, error):
+        result = {"status": "failed", "media_type": "image", "media_sent": False, "file_path": None, "feedback_hint": COMPLETION_FEEDBACK_HINT}
+        if data is None:
+            result["message"] = error or "请求未执行：当前会话无使用权限"
+            return json.dumps(result, ensure_ascii=False)
+        try:
+            path, warn = self._maybe_compress_for_platform(data, event.get_platform_name())
+            result["file_path"] = str(path.resolve())
+            if warn:
+                result["warning"] = warn
+            if event.get_platform_name() == "aiocqhttp":
+                await self._send_image_message(event, path, self.default_chain)
+            else:
+                await event.send(event.image_result(str(path)))
+        except Exception as error:
+            logger.error(f"[ComfyUI] 工具图片发送失败：{error}")
+            result["status"] = "delivery_failed" if result["file_path"] else "failed"
+            result["message"] = "图片已生成，但保存或发送失败。请检查平台日志，不要重复提交生成任务。"
+            return json.dumps(result, ensure_ascii=False)
+        result.update(status="success", media_sent=True, message="图片已生成并发送到当前会话。")
+        return json.dumps(result, ensure_ascii=False)
+
+    async def tool_generate_image(self, event: AstrMessageEvent, prompt: str, negative=None, width=None, height=None, scale=None):
+        data, error = await self._generate_image(event, "qwen", prompt, negative, width, height, scale, notify_progress=False)
+        return await self._send_tool_image(event, data, error)
+
+    async def tool_edit_image(self, event: AstrMessageEvent, prompt: str, negative=None, image_indices=None, width=None, height=None, scale=None, image_paths=None):
+        data, error = await self._generate_image(event, "qwen", prompt, negative, width, height, scale,
+                                                  mode="edit", image_indices=image_indices, image_paths=image_paths, notify_progress=False)
+        return await self._send_tool_image(event, data, error)
+
+    async def tool_draw_sd(self, event: AstrMessageEvent, prompt: str, negative=None, width=None, height=None, scale=None):
+        data, error = await self._generate_image(event, "sd", prompt, negative, width, height, scale, notify_progress=False)
+        return await self._send_tool_image(event, data, error)
+
+    async def tool_image_to_video(self, event: AstrMessageEvent, prompt: str = "", negative: str = "", image_index: int = 1, fps=None, length=None, image_path=None):
+        data, error = await self._generate_video(event, prompt, negative, image_index, fps, length, image_path=image_path, notify_progress=False)
+        result = {"status": "failed", "media_type": "video", "media_sent": False, "file_path": None, "feedback_hint": COMPLETION_FEEDBACK_HINT}
+        if data is None:
+            result["message"] = error or "请求未执行：当前会话无使用权限"
+            return json.dumps(result, ensure_ascii=False)
+        path = self.temp_dir / f"{uuid.uuid4().hex}.mp4"
+        try:
+            path.write_bytes(data)
+            result["file_path"] = str(path.resolve())
+            if event.get_platform_name() == "aiocqhttp":
+                await self._call_send_api(event, f"[CQ:video,file=file://{path}]")
+            else:
+                await event.send(event.chain_result([VideoComponent.fromFileSystem(str(path))]))
+        except Exception as error:
+            logger.error(f"[ComfyUI] 工具视频发送失败：{error}")
+            result["status"] = "delivery_failed" if result["file_path"] else "failed"
+            result["message"] = "视频已生成，但保存或发送失败。请检查平台日志，不要重复提交生成任务。"
+            return json.dumps(result, ensure_ascii=False)
+        result.update(status="success", media_sent=True, message="视频已生成并发送到当前会话。")
+        return json.dumps(result, ensure_ascii=False)
+
+    async def tool_image_tagger(self, event: AstrMessageEvent, image_index: int = 1, image_path=None):
+        text, error = await self._get_image_tags(event, image_index, image_path=image_path, notify_progress=False)
+        return text if text is not None else error or "请求未执行：当前会话无使用权限"

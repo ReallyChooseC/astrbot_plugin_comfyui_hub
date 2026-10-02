@@ -1,4 +1,82 @@
 {
+  "server_url": {
+    "description": "ComfyUI 服务器地址",
+    "type": "string",
+    "default": "http://127.0.0.1:8188",
+    "hint": "ComfyUI API 服务器的完整地址，例如 http://127.0.0.1:8188"
+  },
+  "timeout": {
+    "description": "生成超时时间（秒）",
+    "type": "int",
+    "default": 300,
+    "hint": "等待图片生成的最长时间，超时将返回失败"
+  },
+  "default_chain": {
+    "description": "默认使用合并转发",
+    "type": "bool",
+    "default": false,
+    "hint": "是否默认以合并转发形式发送图片（仅 aiocqhttp 平台支持）"
+  },
+  "enable_qwen": {
+    "description": "启用 /draw（Qwen 2.1）",
+    "type": "bool",
+    "default": true,
+    "hint": "无图时生成，有图时编辑；官方支持 10 张参考图，本地 ComfyUI 节点提供 16 个输入，按顺序完整传入"
+  },
+  "qwen_workflow": {
+    "description": "Qwen 2.1 自定义工作流",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用内置 example_qwen_image.json。自定义 API JSON 放入 plugin_data/astrbot_plugin_comfyui_hub/workflows，并在节点 _meta.hub 中声明绑定。"
+  },
+  "enable_txt2img": {
+    "description": "启用 /draw_sd（SD 动漫）",
+    "type": "bool",
+    "default": true,
+    "hint": "保留原 SD 文生图模型与低资源生成路径"
+  },
+  "sd_workflow": {
+    "description": "SD 动漫 自定义工作流",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用内置 example_sd_image.json。自定义 API JSON 放入 plugin_data/astrbot_plugin_comfyui_hub/workflows，并在节点 _meta.hub 中声明绑定。"
+  },
+  "default_negative_prompt": {
+    "description": "SD 默认负面提示词",
+    "type": "text",
+    "default": "bad hands, low quality, blurry",
+    "hint": "仅用于 /draw_sd；Qwen 默认负面提示词为空"
+  },
+  "enable_img2video": {
+    "description": "启用图生视频功能",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后允许使用图生视频功能（需要图片+提示词）"
+  },
+  "video_workflow": {
+    "description": "视频 自定义工作流",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用内置 example_wan_video.json。自定义 API JSON 放入 plugin_data/astrbot_plugin_comfyui_hub/workflows，并在节点 _meta.hub 中声明绑定。"
+  },
+  "img2video_max_frames": {
+    "description": "最大总帧数",
+    "type": "int",
+    "default": 240,
+    "hint": "fps × 视频长度（秒）的上限。超过时会自动缩短视频长度以满足上限。设为 0 则不限制"
+  },
+  "enable_tagger": {
+    "description": "启用图片标签识别功能",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后允许使用图片标签识别功能"
+  },
+  "tagger_workflow": {
+    "description": "Tagger 自定义工作流",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用内置 example_tagger.json。自定义 API JSON 放入 plugin_data/astrbot_plugin_comfyui_hub/workflows，并在节点 _meta.hub 中声明绑定。"
+  },
   "enable_group_whitelist": {
     "description": "启用群聊白名单",
     "type": "bool",
@@ -40,84 +118,6 @@
     "type": "text",
     "default": "⚠️ 当前会话未在白名单内，绘图服务暂不可用。",
     "hint": "白名单外的会话使用本插件命令时返回的提示文本，支持换行；留空则静默忽略不返回任何消息"
-  },
-  "enable_txt2img": {
-    "description": "启用文生图功能",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后允许使用文生图功能"
-  },
-  "server_url": {
-    "description": "ComfyUI 服务器地址",
-    "type": "string",
-    "default": "http://127.0.0.1:8188",
-    "hint": "ComfyUI API 服务器的完整地址，例如 http://127.0.0.1:8188"
-  },
-  "timeout": {
-    "description": "生成超时时间（秒）",
-    "type": "int",
-    "default": 300,
-    "hint": "等待图片生成的最长时间，超时将返回失败"
-  },
-  "default_negative_prompt": {
-    "description": "默认负面提示词",
-    "type": "text",
-    "default": "bad hands, low quality, blurry",
-    "hint": "文生图时的默认负面提示词"
-  },
-  "default_chain": {
-    "description": "默认使用合并转发",
-    "type": "bool",
-    "default": false,
-    "hint": "是否默认以合并转发形式发送图片（仅 aiocqhttp 平台支持）"
-  },
-  "txt2img_workflow": {
-    "description": "文生图工作流文件名",
-    "type": "string",
-    "default": "example_text2img.json",
-    "hint": "文生图工作流文件名，文件需放在 plugin_data/astrbot_plugin_comfyui_hub/workflows/ 目录下"
-  },
-  "txt2img_positive_node": {
-    "description": "文生图正面提示词节点ID",
-    "type": "string",
-    "default": "6",
-    "hint": "工作流中正面提示词的节点编号"
-  },
-  "txt2img_negative_node": {
-    "description": "文生图负面提示词节点ID",
-    "type": "string",
-    "default": "7",
-    "hint": "工作流中负面提示词的节点编号"
-  },
-  "resolution_node": {
-    "description": "分辨率节点ID",
-    "type": "string",
-    "default": "",
-    "hint": "控制分辨率的节点编号，留空则自动查找 EmptyLatentImage 节点"
-  },
-  "resolution_width_field": {
-    "description": "宽度字段名",
-    "type": "string",
-    "default": "width",
-    "hint": "分辨率节点中宽度参数的字段名"
-  },
-  "resolution_height_field": {
-    "description": "高度字段名",
-    "type": "string",
-    "default": "height",
-    "hint": "分辨率节点中高度参数的字段名"
-  },
-  "upscale_node": {
-    "description": "超分节点ID",
-    "type": "string",
-    "default": "",
-    "hint": "控制超分倍率的节点编号，留空则不控制"
-  },
-  "upscale_scale_field": {
-    "description": "超分倍率字段名",
-    "type": "string",
-    "default": "resize_scale",
-    "hint": "超分节点中倍率参数的字段名"
   },
   "enable_input_censorship": {
     "description": "启用输入审查",
@@ -178,169 +178,40 @@
     "description": "审查异常时的处理策略",
     "type": "string",
     "default": "fail_open",
-    "options": ["fail_open", "fail_closed"],
+    "options": [
+      "fail_open",
+      "fail_closed"
+    ],
     "hint": "LLM 审查异常（提供商挂掉、超时、API 报错）时的默认行为：fail_open 放行，fail_closed 拦截"
   },
-  "enable_tagger": {
-    "description": "启用图片标签识别功能",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后允许使用图片标签识别功能"
-  },
-  "tagger_workflow": {
-    "description": "Tagger工作流文件名",
-    "type": "string",
-    "default": "",
-    "hint": "图片标签识别工作流文件名"
-  },
-  "tagger_input_node": {
-    "description": "Tagger输入节点ID",
-    "type": "string",
-    "default": "",
-    "hint": "Tagger工作流中LoadImage节点的编号"
-  },
-  "tagger_output_node": {
-    "description": "Tagger输出节点ID",
-    "type": "string",
-    "default": "",
-    "hint": "Tagger工作流中文本输出的节点编号"
-  },
-  "enable_img2img": {
-    "description": "启用图生图功能",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后允许使用图生图功能"
-  },
-  "img2img_workflow": {
-    "description": "图生图工作流文件名",
-    "type": "string",
-    "default": "example_img2img.json",
-    "hint": "图生图工作流文件名，文件需放在 plugin_data/astrbot_plugin_comfyui_hub/workflows/ 目录下"
-  },
-  "img2img_positive_node": {
-    "description": "图生图正面提示词节点ID",
-    "type": "string",
-    "default": "20",
-    "hint": "图生图工作流中正面提示词的节点编号"
-  },
-  "img2img_negative_node": {
-    "description": "图生图负面提示词节点ID",
-    "type": "string",
-    "default": "21",
-    "hint": "图生图工作流中负面提示词的节点编号"
-  },
-  "img2img_input_node": {
-    "description": "图生图输入节点ID（逗号分隔支持多图）",
-    "type": "string",
-    "default": "37:0,38:0,39:0",
-    "hint": "图生图工作流中LoadImage节点的编号，多图输入时用逗号分隔（如: 15,16,17），图片按顺序分配到对应节点。注意：如果LoadImage与缩放等节点成组，填写LoadImage节点ID即可，依赖节点会自动同步移除"
-  },
   "enable_img2img_input_censorship": {
-    "description": "启用图生图输入审查",
+    "description": "启用Qwen 图像输入审查",
     "type": "bool",
     "default": false,
-    "hint": "开启后将对图生图用户输入的图片进行审查（通过多模态LLM审查图片）"
+    "hint": "开启后将对Qwen 图像用户输入的图片进行审查（通过多模态LLM审查图片）"
   },
   "img2img_input_censorship_use_llm": {
-    "description": "图生图输入审查使用多模态LLM",
+    "description": "Qwen 图像输入审查使用多模态LLM",
     "type": "bool",
     "default": true,
-    "hint": "图生图输入审查时是否使用多模态LLM审查用户输入的图片"
+    "hint": "Qwen 图像输入审查时是否使用多模态LLM审查用户输入的图片"
   },
   "enable_img2img_output_censorship": {
-    "description": "启用图生图输出审查",
+    "description": "启用Qwen 图像输出审查",
     "type": "bool",
     "default": false,
-    "hint": "开启后将对图生图生成的图片进行审查"
+    "hint": "开启后将对Qwen 图像生成的图片进行审查"
   },
   "img2img_output_censorship_use_llm": {
-    "description": "图生图输出审查使用多模态LLM",
+    "description": "Qwen 图像输出审查使用多模态LLM",
     "type": "bool",
     "default": true,
-    "hint": "图生图输出审查时是否使用多模态LLM直接审查图片内容"
+    "hint": "Qwen 图像输出审查时是否使用多模态LLM直接审查图片内容"
   },
   "img2img_output_censorship_use_tagger": {
-    "description": "图生图输出审查使用Tagger",
+    "description": "Qwen 图像输出审查使用Tagger",
     "type": "bool",
     "default": true,
-    "hint": "图生图输出审查时是否使用Tagger获取图片标签并进行关键词审查（无LLM参与）"
-  },
-  "enable_img2video": {
-    "description": "启用图生视频功能",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后允许使用图生视频功能（需要图片+提示词）"
-  },
-  "img2video_workflow": {
-    "description": "图生视频工作流文件名",
-    "type": "string",
-    "default": "example_image2video.json",
-    "hint": "图生视频工作流文件名，文件需放在 plugin_data/astrbot_plugin_comfyui_hub/workflows/ 目录下"
-  },
-  "img2video_positive_node": {
-    "description": "图生视频正面提示词节点ID",
-    "type": "string",
-    "default": "3",
-    "hint": "图生视频工作流中正面提示词的节点编号"
-  },
-  "img2video_negative_node": {
-    "description": "图生视频负面提示词节点ID",
-    "type": "string",
-    "default": "4",
-    "hint": "图生视频工作流中负面提示词的节点编号"
-  },
-  "img2video_input_node": {
-    "description": "图生视频输入图片节点ID",
-    "type": "string",
-    "default": "2",
-    "hint": "图生视频工作流中 LoadImage 节点的编号"
-  },
-  "img2video_resolution_node": {
-    "description": "图生视频分辨率节点ID",
-    "type": "string",
-    "default": "1",
-    "hint": "用于设置输出分辨率的节点编号（通常是 WanImageToVideo 节点），插件会按输入图比例计算并写入"
-  },
-  "img2video_resolution_width_field": {
-    "description": "分辨率节点宽度字段名",
-    "type": "string",
-    "default": "width",
-    "hint": "分辨率节点中宽度参数的字段名"
-  },
-  "img2video_resolution_height_field": {
-    "description": "分辨率节点高度字段名",
-    "type": "string",
-    "default": "height",
-    "hint": "分辨率节点中高度参数的字段名"
-  },
-  "img2video_fps_node": {
-    "description": "图生视频帧率节点ID",
-    "type": "string",
-    "default": "18",
-    "hint": "用于设置帧率（fps）的节点编号，留空则不修改"
-  },
-  "img2video_fps_field": {
-    "description": "帧率节点字段名",
-    "type": "string",
-    "default": "value",
-    "hint": "帧率节点中数值字段的字段名"
-  },
-  "img2video_length_node": {
-    "description": "图生视频长度节点ID",
-    "type": "string",
-    "default": "20",
-    "hint": "用于设置视频长度（秒）的节点编号，留空则不修改"
-  },
-  "img2video_length_field": {
-    "description": "长度节点字段名",
-    "type": "string",
-    "default": "value",
-    "hint": "长度节点中数值字段的字段名"
-  },
-  "img2video_max_frames": {
-    "description": "最大总帧数",
-    "type": "int",
-    "default": 240,
-    "hint": "fps × 视频长度（秒）的上限。超过时会自动缩短视频长度以满足上限。设为 0 则不限制"
+    "hint": "Qwen 图像输出审查时是否使用Tagger获取图片标签并进行关键词审查（无LLM参与）"
   }
 }

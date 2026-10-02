@@ -3,11 +3,12 @@ import uuid
 from typing import Optional
 
 import aiohttp
+from astrbot.api import logger
 
 
 class ComfyUIAPI:
     def __init__(self, server_url: str = "http://127.0.0.1:8188", timeout: int = 300):
-        self.server_url = server_url
+        self.server_url = server_url.rstrip("/")
         self.timeout = timeout
         # 用 UUID 避免多 AstrBot 实例共享同一 ComfyUI 时 client_id 撞号导致的归属判错
         self.client_id = uuid.uuid4().hex
@@ -17,8 +18,7 @@ class ComfyUIAPI:
     async def get_queue_info(self) -> dict:
         """获取 ComfyUI 队列状态（运行中和等待中的任务）
 
-        返回格式: {"queue_running": [[prompt_id, workflow, client_id], ...], "queue_pending": [...]}
-        每个队列项为 [prompt_id, prompt_workflow_dict, client_id]
+        每个队列项为 [number, prompt_id, workflow, extra_data, outputs_to_execute]。
         """
         try:
             async with aiohttp.ClientSession() as session:
@@ -35,23 +35,11 @@ class ComfyUIAPI:
         return len(info.get("queue_running", [])) > 0 or len(info.get("queue_pending", [])) > 0
 
     def _is_own_task(self, queue_item) -> bool:
-        """判断队列项是否为本插件提交的任务
-
-        ComfyUI 队列项格式为 (number, prompt_id, prompt_workflow_dict, client_id)
-        也可能为 (prompt_id, prompt_workflow_dict, client_id) 旧格式
-        client_id 可能在索引 3 或 2，需要兼容两种格式
-        """
-        try:
-            if isinstance(queue_item, (list, tuple)):
-                # 4元素格式: (number, prompt_id, workflow, client_id)
-                if len(queue_item) >= 4:
-                    return str(queue_item[3]) == self.client_id
-                # 3元素格式: (prompt_id, workflow, client_id)
-                if len(queue_item) >= 3:
-                    return str(queue_item[2]) == self.client_id
-        except Exception:
-            pass
-        return False
+        """ComfyUI 队列第 4 项为 extra_data，client_id 存放在其中。"""
+        if not isinstance(queue_item, (list, tuple)) or len(queue_item) < 4:
+            return False
+        extra_data = queue_item[3]
+        return isinstance(extra_data, dict) and extra_data.get("client_id") == self.client_id
 
     async def get_own_queue_status(self) -> dict:
         """获取本插件提交的任务在队列中的状态
@@ -70,20 +58,8 @@ class ComfyUIAPI:
         }
 
     def _get_prompt_id_from_item(self, queue_item) -> Optional[str]:
-        """从队列项中提取 prompt_id
-
-        ComfyUI 队列项格式为 (number, prompt_id, prompt_workflow_dict, client_id)
-        也可能为 (prompt_id, prompt_workflow_dict, client_id) 旧格式
-        prompt_id 可能在索引 1 或 0，需要兼容两种格式
-        """
-        try:
-            if isinstance(queue_item, (list, tuple)):
-                if len(queue_item) >= 4:
-                    return str(queue_item[1])
-                if len(queue_item) >= 1:
-                    return str(queue_item[0])
-        except Exception:
-            pass
+        if isinstance(queue_item, (list, tuple)) and len(queue_item) >= 2:
+            return str(queue_item[1])
         return None
 
     async def is_prompt_in_queue(self, prompt_id: str) -> bool:
@@ -113,7 +89,6 @@ class ComfyUIAPI:
         Returns:
             已等待的秒数
         """
-        from astrbot.api import logger
         waited = 0.0
         last_notify_time = -60.0  # 初始化为-60，确保首次检测到排队时立即通知
         while True:
@@ -128,7 +103,8 @@ class ComfyUIAPI:
                 logger.warning(f"[ComfyUI] 队列等待超时（{max_wait:.0f}s），放弃排队直接提交任务")
                 return waited
 
-            logger.info(f"[ComfyUI] 本插件任务运行中，等待... (本插件运行: {status['own_running']}, 本插件排队: {status['own_pending']}, 总运行: {status['total_running']}, 总排队: {status['total_pending']}, 已等待: {waited:.0f}s)")
+            if waited == 0:
+                logger.info("[ComfyUI] 等待本插件正在运行的任务完成")
 
             # 通过回调通知用户（首次立即通知，之后每隔60秒通知一次）
             if on_wait_callback and waited - last_notify_time >= 60:
@@ -152,10 +128,8 @@ class ComfyUIAPI:
                 else:
                     try:
                         error_detail = await resp.text()
-                        from astrbot.api import logger
                         logger.error(f"[ComfyUI] 提交任务失败，状态码: {resp.status}, 详情: {error_detail}")
                     except:
-                        from astrbot.api import logger
                         logger.error(f"[ComfyUI] 提交任务失败，状态码: {resp.status}")
         return None
 
@@ -180,7 +154,6 @@ class ComfyUIAPI:
             on_wait_callback: 队列等待回调
             on_submitted_callback: 提交成功后的回调
         """
-        from astrbot.api import logger
 
         async with self._submit_lock:
             queue_waited = await self._wait_queue_idle(max_wait=max_wait, on_wait_callback=on_wait_callback)
@@ -269,7 +242,11 @@ class ComfyUIAPI:
                         if resp.status == 200:
                             history = await resp.json()
                             if prompt_id in history:
-                                outputs = history[prompt_id].get("outputs", {})
+                                record = history[prompt_id]
+                                if record.get("status", {}).get("status_str") == "error":
+                                    logger.error(f"[ComfyUI] 任务 {prompt_id} 执行失败，请查看 ComfyUI 日志")
+                                    return None
+                                outputs = record.get("outputs", {})
                                 for node_output in outputs.values():
                                     # 兼容多种字段：videos / gifs / images（部分视频节点输出沿用 images 字段）
                                     for key in ("videos", "gifs", "images"):
@@ -281,13 +258,8 @@ class ComfyUIAPI:
                                             # 跳过纯图片输出
                                             if key == "images" and not self._is_video_filename(filename):
                                                 continue
-                                            url = (
-                                                f"{self.server_url}/view?"
-                                                f"filename={filename}"
-                                                f"&subfolder={item.get('subfolder', '')}"
-                                                f"&type={item.get('type', 'output')}"
-                                            )
-                                            async with session.get(url) as v_resp:
+                                            params = {"filename": filename, "subfolder": item.get("subfolder", ""), "type": item.get("type", "output")}
+                                            async with session.get(f"{self.server_url}/view", params=params) as v_resp:
                                                 if v_resp.status == 200:
                                                     return await v_resp.read()
                 except (aiohttp.ClientError, asyncio.TimeoutError, KeyError):
@@ -314,7 +286,6 @@ class ComfyUIAPI:
             tasks_ahead: 前方任务数（运行中+排队前方）
             extra_timeout: 额外超时秒数
         """
-        from astrbot.api import logger
         info = await self.get_queue_info()
         running = info.get("queue_running", [])
         pending = info.get("queue_pending", [])
@@ -362,12 +333,16 @@ class ComfyUIAPI:
                         if resp.status == 200:
                             history = await resp.json()
                             if prompt_id in history:
-                                outputs = history[prompt_id].get("outputs", {})
+                                record = history[prompt_id]
+                                if record.get("status", {}).get("status_str") == "error":
+                                    logger.error(f"[ComfyUI] 任务 {prompt_id} 执行失败，请查看 ComfyUI 日志")
+                                    return None
+                                outputs = record.get("outputs", {})
                                 for node_output in outputs.values():
                                     if "images" in node_output and node_output["images"]:
                                         img = node_output["images"][0]
-                                        img_url = f"{self.server_url}/view?filename={img['filename']}&subfolder={img['subfolder']}&type={img['type']}"
-                                        async with session.get(img_url) as img_resp:
+                                        params = {"filename": img["filename"], "subfolder": img.get("subfolder", ""), "type": img.get("type", "output")}
+                                        async with session.get(f"{self.server_url}/view", params=params) as img_resp:
                                             if img_resp.status == 200:
                                                 return await img_resp.read()
                 except (aiohttp.ClientError, asyncio.TimeoutError, KeyError):
@@ -383,7 +358,6 @@ class ComfyUIAPI:
                 if resp.status == 200:
                     return True
                 else:
-                    from astrbot.api import logger
                     try:
                         error_detail = await resp.text()
                         logger.error(f"[ComfyUI] 上传图片失败，状态码: {resp.status}, 详情: {error_detail}")
@@ -410,7 +384,11 @@ class ComfyUIAPI:
                         if resp.status == 200:
                             history = await resp.json()
                             if prompt_id in history:
-                                outputs = history[prompt_id].get("outputs", {})
+                                record = history[prompt_id]
+                                if record.get("status", {}).get("status_str") == "error":
+                                    logger.error(f"[ComfyUI] 任务 {prompt_id} 执行失败，请查看 ComfyUI 日志")
+                                    return None
+                                outputs = record.get("outputs", {})
 
                                 # 如果指定了输出节点，只查找该节点的输出
                                 if output_node and output_node in outputs:

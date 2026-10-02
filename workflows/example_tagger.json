@@ -14,7 +14,10 @@
     },
     "class_type": "WD14Tagger|pysssss",
     "_meta": {
-      "title": "WD14 Tagger 🐍"
+      "title": "WD14 Tagger 🐍",
+      "hub": {
+        "output": null
+      }
     }
   },
   "2": {
@@ -23,7 +26,10 @@
     },
     "class_type": "LoadImage",
     "_meta": {
-      "title": "加载图像"
+      "title": "加载图像",
+      "hub": {
+        "image": "image"
+      }
     }
   }
 }

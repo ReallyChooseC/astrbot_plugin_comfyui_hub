@@ -27,7 +27,11 @@
     },
     "class_type": "WanImageToVideo",
     "_meta": {
-      "title": "图像到视频（Wan）"
+      "title": "图像到视频（Wan）",
+      "hub": {
+        "width": "width",
+        "height": "height"
+      }
     }
   },
   "2": {
@@ -36,7 +40,10 @@
     },
     "class_type": "LoadImage",
     "_meta": {
-      "title": "加载图像"
+      "title": "加载图像",
+      "hub": {
+        "image": "image"
+      }
     }
   },
   "3": {
@@ -49,7 +56,10 @@
     },
     "class_type": "CLIPTextEncode",
     "_meta": {
-      "title": "CLIP文本编码"
+      "title": "CLIP文本编码",
+      "hub": {
+        "positive": "text"
+      }
     }
   },
   "4": {
@@ -62,7 +72,10 @@
     },
     "class_type": "CLIPTextEncode",
     "_meta": {
-      "title": "CLIP文本编码"
+      "title": "CLIP文本编码",
+      "hub": {
+        "negative": "text"
+      }
     }
   },
   "5": {
@@ -198,7 +211,10 @@
     },
     "class_type": "PrimitiveFloat",
     "_meta": {
-      "title": "帧率"
+      "title": "帧率",
+      "hub": {
+        "fps": "value"
+      }
     }
   },
   "19": {
@@ -224,7 +240,10 @@
     },
     "class_type": "PrimitiveFloat",
     "_meta": {
-      "title": "视频长度（秒）"
+      "title": "视频长度（秒）",
+      "hub": {
+        "length": "value"
+      }
     }
   },
   "22": {

@@ -46,7 +46,11 @@
     },
     "class_type": "EmptyLatentImage",
     "_meta": {
-      "title": "空Latent图像"
+      "title": "空Latent图像",
+      "hub": {
+        "width": "width",
+        "height": "height"
+      }
     }
   },
   "6": {
@@ -59,7 +63,10 @@
     },
     "class_type": "CLIPTextEncode",
     "_meta": {
-      "title": "CLIP文本编码"
+      "title": "CLIP文本编码",
+      "hub": {
+        "positive": "text"
+      }
     }
   },
   "7": {
@@ -72,7 +79,10 @@
     },
     "class_type": "CLIPTextEncode",
     "_meta": {
-      "title": "CLIP文本编码"
+      "title": "CLIP文本编码",
+      "hub": {
+        "negative": "text"
+      }
     }
   },
   "8": {
