@@ -1,7 +1,7 @@
 name: astrbot_plugin_comfyui_hub
 display_name: ComfyUI集成
 desc: 为 AstrBot 提供 ComfyUI 调用能力的插件，支持 Qwen 2.1 生成与多图编辑 / SD 动漫生成 / 图生视频 / 标签识别。
-version: v1.3.0
+version: v1.3.1
 astrbot_version: ">=4.25.1"
 author: ChooseC
 repo: https://github.com/ReallyChooseC/astrbot_plugin_comfyui_hub

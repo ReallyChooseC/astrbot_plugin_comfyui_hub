@@ -5,9 +5,17 @@ from pathlib import Path
 
 from PIL import Image
 from astrbot.api import logger
-from astrbot.core.computer.computer_client import get_booter
-from astrbot.core.tools.computer_tools.util import workspace_root
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+
+try:
+    from astrbot.core.astr_agent_runtime.computer.computer_client import get_booter
+    from astrbot.core.astr_agent_runtime.tools.computer_tools.util import workspace_root
+except ModuleNotFoundError as exc:
+    if exc.name != "astrbot.core.astr_agent_runtime":
+        raise
+    # AstrBot before 4.30
+    from astrbot.core.computer.computer_client import get_booter
+    from astrbot.core.tools.computer_tools.util import workspace_root
 
 
 def _read_image(path, max_bytes):

@@ -1,5 +1,12 @@
 from astrbot.core.agent.tool import FunctionTool
-from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+
+try:
+    from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+except ModuleNotFoundError as exc:
+    if exc.name != "astrbot.core.astr_agent_runtime":
+        raise
+    # AstrBot before 4.30
+    from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
 
 
 class ComfyUITool(FunctionTool):

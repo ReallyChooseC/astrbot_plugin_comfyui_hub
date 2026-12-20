@@ -13,6 +13,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.message_components import Image as ImageComponent, Reply, Video as VideoComponent
 from astrbot.api.star import Context, Star
+from astrbot.core import astrbot_config
 from astrbot.core.agent.message import UserMessageSegment, TextPart, ImageURLPart
 
 from .comfyui_api import ComfyUIAPI
@@ -249,33 +250,71 @@ class ComfyUIHub(Star):
         result = await self._call_send_api(event, message)
         return self._extract_and_record_message(result, event)
 
-    async def _send_image_message(self, event: AstrMessageEvent, image_file: Path, chain: bool = False) -> Optional[str]:
-        """发送图片消息并记录消息ID"""
-        group_id = event.get_group_id()
-
-        if group_id and chain:
+    @staticmethod
+    async def _image_segment(image: ImageComponent, *, use_service: bool = True) -> dict:
+        base = astrbot_config.get("callback_api_base")
+        if use_service and base:
             try:
-                forward_msg = [{
-                    "type": "node",
-                    "data": {
-                        "user_id": int(event.get_sender_id()),
-                        "nickname": "ComfyUI",
-                        "content": [
-                            {"type": "image", "data": {"file": f"file://{image_file}"}}
-                        ],
-                    },
-                }]
+                url = await image.register_to_file_service()
+                # 部分 AstrBot 版本会在回调地址末尾再拼接一个斜杠。
+                if base.endswith("/") and url.startswith(base + "/"):
+                    url = base.rstrip("/") + url[len(base):]
+                return {"type": "image", "data": {"file": url}}
+            except Exception as exc:
+                logger.warning(f"[ComfyUI] 图片注册失败，改用 Base64 ({type(exc).__name__})")
+        data = await image.convert_to_base64()
+        return {"type": "image", "data": {"file": f"base64://{data}"}}
+
+    async def _send_image_message(self, event: AstrMessageEvent, image_file: Path, chain: bool = False) -> Optional[str]:
+        # 使用绝对路径，避免旧版 AstrBot 对含空格的 file URI 解码不一致。
+        image = ImageComponent(file=str(image_file.resolve()))
+        return await self._send_onebot_media(event, image, chain)
+
+    async def _send_video_message(self, event: AstrMessageEvent, path: Path):
+        # 旧版 fromFileSystem 直接拼接路径，文件名中的 # 会被解析为 URI 片段。
+        video = VideoComponent(file=path.resolve().as_uri())
+        return await self._send_onebot_media(event, video)
+
+    async def _send_onebot_media(self, event, media, chain=False):
+        """使用 AstrBot 的文件服务和组件，保留 OneBot 返回的消息 ID 供撤回。"""
+        from aiocqhttp.exceptions import ActionFailed, ApiNotAvailable
+
+        is_image = isinstance(media, ImageComponent)
+        group_id = event.get_group_id()
+        forward = bool(is_image and group_id and chain)
+        segment = await self._image_segment(media) if is_image else await media.to_dict()
+        try:
+            if forward:
                 result = await event.bot.api.call_action(
                     "send_group_forward_msg",
                     group_id=int(group_id),
-                    messages=forward_msg,
+                    messages=[{"type": "node", "data": {
+                        "user_id": int(event.get_sender_id()),
+                        "nickname": "ComfyUI",
+                        "content": [segment],
+                    }}],
                 )
-            except Exception as e:
-                logger.error(f"合并转发发送失败: {e}")
-                result = await self._call_send_api(event, f"[CQ:image,file=file://{image_file}]")
-        else:
-            result = await self._call_send_api(event, f"[CQ:image,file=file://{image_file}]")
-
+            else:
+                result = await self._call_send_api(event, [segment])
+        except (ActionFailed, ApiNotAvailable) as exc:
+            # 只在 OneBot 明确拒绝后重试一次。网络超时时消息可能已经发出。
+            details = exc.result if isinstance(exc, ActionFailed) else {}
+            reason = " ".join(str(details.get(k, "")) for k in ("message", "wording", "msg"))
+            remote = segment["data"]["file"].startswith(("http://", "https://"))
+            if remote and re.search(r"下载(?:文件|图片|视频)?失败|无法下载|failed to download|download failed", reason, re.I):
+                if is_image:
+                    logger.warning("[ComfyUI] OneBot 下载失败，改用 Base64 发送图片")
+                    segment = await self._image_segment(media, use_service=False)
+                else:
+                    logger.warning("[ComfyUI] OneBot 下载失败，改用本地路径发送视频")
+                    segment = {"type": "video", "data": {"file": media.file}}
+            elif forward:
+                logger.warning("[ComfyUI] 合并转发失败，改为普通图片消息")
+                # 文件服务链接默认只能读取一次。
+                segment = await self._image_segment(media)
+            else:
+                raise
+            result = await self._call_send_api(event, [segment])
         return self._extract_and_record_message(result, event)
 
     async def _call_send_api(self, event: AstrMessageEvent, message):
@@ -1137,10 +1176,10 @@ class ComfyUIHub(Star):
 
         if event.get_platform_name() == "aiocqhttp":
             try:
-                await self._call_send_api(event, f"[CQ:video,file=file://{temp_file}]")
+                await self._send_video_message(event, temp_file)
             except Exception as e:
-                logger.error(f"[图生视频] 视频发送失败: {e}")
-                yield event.plain_result(f"⚠️ 视频已生成但发送失败: {e}")
+                logger.error(f"[图生视频] 视频发送失败 ({type(e).__name__})")
+                yield event.plain_result("⚠️ 视频已生成但发送失败，请检查文件服务或共享路径。")
                 return
         else:
             yield event.chain_result([VideoComponent.fromFileSystem(str(temp_file))])
@@ -1164,7 +1203,7 @@ class ComfyUIHub(Star):
             else:
                 await event.send(event.image_result(str(path)))
         except Exception as error:
-            logger.error(f"[ComfyUI] 工具图片发送失败：{error}")
+            logger.error(f"[ComfyUI] 工具图片发送失败 ({type(error).__name__})")
             result["status"] = "delivery_failed" if result["file_path"] else "failed"
             result["message"] = "图片已生成，但保存或发送失败。请检查平台日志，不要重复提交生成任务。"
             return json.dumps(result, ensure_ascii=False)
@@ -1195,11 +1234,11 @@ class ComfyUIHub(Star):
             path.write_bytes(data)
             result["file_path"] = str(path.resolve())
             if event.get_platform_name() == "aiocqhttp":
-                await self._call_send_api(event, f"[CQ:video,file=file://{path}]")
+                await self._send_video_message(event, path)
             else:
                 await event.send(event.chain_result([VideoComponent.fromFileSystem(str(path))]))
         except Exception as error:
-            logger.error(f"[ComfyUI] 工具视频发送失败：{error}")
+            logger.error(f"[ComfyUI] 工具视频发送失败 ({type(error).__name__})")
             result["status"] = "delivery_failed" if result["file_path"] else "failed"
             result["message"] = "视频已生成，但保存或发送失败。请检查平台日志，不要重复提交生成任务。"
             return json.dumps(result, ensure_ascii=False)
